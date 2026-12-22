@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Huddle</title>
+<style>
+:root{--bg:#eef3f1;--panel:#fff;--ink:#14302b;--line:#cbd9d5;--accent:#0f766e;--mine:#ccefe4}
+@media(prefers-color-scheme:dark){:root{--bg:#10201d;--panel:#182d29;--ink:#e5f2ee;--line:#2e4a44;--accent:#2aa597;--mine:#21524a;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;height:100dvh;font:16px system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+button,input{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button{background:var(--accent);border-color:var(--accent);color:#fff;cursor:pointer}
+[hidden]{display:none!important}
+#login{height:100%;display:grid;place-content:center;text-align:center}
+#app{height:100%;display:grid;grid-template-columns:260px 1fr}
+aside,main{display:flex;flex-direction:column;min-height:0}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:10px;gap:8px}
+#list{overflow:auto;flex:1}
+#list button{display:block;width:100%;text-align:left;background:none;color:var(--ink);border:0}
+#list button.on{background:var(--mine)}
+header,form{display:flex;gap:6px;padding:10px;flex-wrap:wrap;align-items:center}
+header b{flex:1}
+#msgs{flex:1;overflow:auto;padding:12px}
+.m{background:var(--panel);padding:8px 12px;border-radius:12px;margin:0 auto 8px 0;width:fit-content;max-width:80%;white-space:pre-wrap;overflow-wrap:anywhere}
+.m.me{background:var(--mine);margin-right:0;margin-left:auto}
+.m small{display:block;opacity:.65}
+form input{flex:1}
+#call{background:#000;padding:8px}
+#videos{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px}
+video{width:100%;max-height:30vh;border-radius:8px}
+#call div:last-child{display:flex;gap:6px;justify-content:center;padding-top:6px}
+@media(max-width:600px){#app{grid-template-columns:1fr;grid-template-rows:35% 65%}}
+</style>
+</head>
+<body>
+<section id="login"><h1>Huddle</h1><p>Chat and call with your friends.</p><button id="signIn">Sign in with Google</button></section>
+
+<div id="app" hidden>
+  <aside>
+    <b id="myName"></b>
+    <button id="newDm">New direct message</button>
+    <button id="newGroup">New group</button>
+    <div id="list"></div>
+    <button id="signOut">Sign out</button>
+  </aside>
+  <main>
+    <header>
+      <b id="title">Pick or start a chat</b>
+      <span id="tools" hidden>
+        <button id="add">Add person</button>
+        <button id="voice">Voice call</button>
+        <button id="video">Video call</button>
+      </span>
+    </header>
+    <div id="call" hidden>
+      <div id="videos"></div>
+      <div><button id="mute">Mute</button><button id="cam">Camera off</button><button id="hang">Leave call</button></div>
+    </div>
+    <div id="msgs"></div>
+    <form id="send" hidden><input id="text" maxlength="1000" placeholder="Message" autocomplete="off"><button>Send</button></form>
+  </main>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, doc, collection, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, query, where, orderBy, limitToLast, arrayUnion } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+// PASTE YOUR FIREBASE CONFIG HERE
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT_ID",
+  appId: "YOUR_APP_ID"
+};
+
+const fb = initializeApp(firebaseConfig);
+const auth = getAuth(fb), db = getFirestore(fb);
+const $ = id => document.getElementById(id);
+const fail = e => alert(e.message);
+let me, chats = [], current, stopChats, stopMsgs, stopPeers, call;
+
+$("signIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(fail);
+$("signOut").onclick = async () => { await leaveCall(); await signOut(auth); location.reload(); };
+
+onAuthStateChanged(auth, async user => {
+  if (!user) return;
+  me = user;
+  $("login").hidden = true; $("app").hidden = false;
+  $("myName").textContent = me.displayName;
+  await setDoc(doc(db, "emails", me.email.toLowerCase()), { uid: me.uid, name: me.displayName }).catch(fail);
+  stopChats?.();
+  stopChats = onSnapshot(query(collection(db, "chats"), where("members", "array-contains", me.uid)), snap => {
+    chats = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (current) current = chats.find(c => c.id === current.id) || current;
+    drawList();
+  }, fail);
+});
+
+const label = c => c.type === "group" ? c.name : Object.entries(c.names).find(([id]) => id !== me.uid)?.[1] || "Just you";
+
+function drawList() {
+  $("list").replaceChildren(...chats.sort((a, b) => b.updated - a.updated).map(c => {
+    const b = document.createElement("button");
+    b.textContent = (c.type === "group" ? "👥 " : "👤 ") + label(c);
+    b.className = c.id === current?.id ? "on" : "";
+    b.onclick = () => openChat(c);
+    return b;
+  }));
+  if (current) $("title").textContent = label(current);
+}
+
+async function findUser(email) {
+  const snap = await getDoc(doc(db, "emails", email.trim().toLowerCase()));
+  if (!snap.exists()) throw new Error(email + " hasn't signed in to this site yet.");
+  return snap.data();
+}
+
+$("newDm").onclick = async () => {
+  const email = prompt("Friend's Google email:");
+  if (!email) return;
+  try {
+    const u = await findUser(email);
+    if (u.uid === me.uid) return alert("That's you.");
+    const members = [me.uid, u.uid].sort();
+    const id = members.join("_");
+    const data = { type: "dm", members, names: { [me.uid]: me.displayName, [u.uid]: u.name }, updated: Date.now() };
+    await setDoc(doc(db, "chats", id), data, { merge: true });
+    openChat({ id, ...data });
+  } catch (e) { fail(e); }
+};
+
+$("newGroup").onclick = async () => {
+  const name = prompt("Group name:")?.trim();
+  const emails = name && prompt("Friends' emails, separated by commas:");
+  if (!emails) return;
+  try {
+    const users = await Promise.all(emails.split(",").filter(e => e.trim()).map(findUser));
+    const names = { [me.uid]: me.displayName };
+    users.forEach(u => names[u.uid] = u.name);
+    const data = { type: "group", name, members: Object.keys(names), names, updated: Date.now() };
+    const ref = await addDoc(collection(db, "chats"), data);
+    openChat({ id: ref.id, ...data });
+  } catch (e) { fail(e); }
+};
+
+$("add").onclick = async () => {
+  const email = prompt("Email to add (they'll see the chat history):");
+  if (!email) return;
+  try {
+    const u = await findUser(email);
+    await updateDoc(doc(db, "chats", current.id), { members: arrayUnion(u.uid), [`names.${u.uid}`]: u.name });
+  } catch (e) { fail(e); }
+};
+
+const sub = (name, chatId = current.id) => collection(db, "chats", chatId, name);
+
+async function openChat(c) {
+  if (call && call.chatId !== c.id) await leaveCall();
+  current = c;
+  stopMsgs?.(); stopPeers?.();
+  $("tools").hidden = $("send").hidden = false;
+  $("add").hidden = c.type !== "group";
+  drawList();
+  stopMsgs = onSnapshot(query(sub("messages"), orderBy("at"), limitToLast(100)), snap => {
+    $("msgs").replaceChildren(...snap.docs.map(d => {
+      const m = d.data(), el = document.createElement("div"), who = document.createElement("small");
+      el.className = "m" + (m.from === me.uid ? " me" : "");
+      who.textContent = current.names[m.from] || "Someone";
+      el.append(who, m.text);
+      return el;
+    }));
+    $("msgs").scrollTop = $("msgs").scrollHeight;
+  }, fail);
+  stopPeers = onSnapshot(sub("peers"), snap => {
+    const live = snap.docs.filter(d => d.id !== me.uid && Date.now() - d.data().seen < 45000);
+    $("voice").textContent = live.length ? `Join voice (${live.length})` : "Voice call";
+    $("video").textContent = live.length ? `Join video (${live.length})` : "Video call";
+    if (call) for (const id in call.pcs)
+      if (!snap.docs.some(d => d.id === id)) drop(id);
+  });
+}
+
+$("send").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  $("text").value = "";
+  try {
+    await addDoc(sub("messages"), { from: me.uid, text, at: Date.now() });
+    await updateDoc(doc(db, "chats", current.id), { updated: Date.now() });
+  } catch (err) { fail(err); }
+};
+
+// ---- Calls: WebRTC, each person connects to every other person ----
+$("voice").onclick = () => joinCall(false);
+$("video").onclick = () => joinCall(true);
+
+async function joinCall(withVideo) {
+  if (call) return;
+  const c = call = { chatId: current.id, sid: crypto.randomUUID(), pcs: {} };
+  try {
+    c.stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: withVideo });
+    $("call").hidden = false;
+    $("cam").hidden = !withVideo;
+    $("mute").textContent = "Mute"; $("cam").textContent = "Camera off";
+    addVideo("me", c.stream, true);
+
+    const inbox = query(sub("signals", c.chatId), where("to", "==", me.uid));
+    for (const d of (await getDocs(inbox)).docs) await deleteDoc(d.ref);
+    let queue = Promise.resolve(); // handle signals one at a time, in order
+    c.stop = onSnapshot(inbox, snap => snap.docChanges().forEach(ch => {
+      if (ch.type !== "added") return;
+      queue = queue.then(async () => {
+        const s = ch.doc.data();
+        deleteDoc(ch.doc.ref);
+        if (call !== c || (s.toSid && s.toSid !== c.sid)) return;
+        if (s.type === "offer") {
+          drop(s.from);
+          const p = connect(s.from, s.fromSid);
+          await p.pc.setRemoteDescription(JSON.parse(s.data));
+          await p.pc.setLocalDescription(await p.pc.createAnswer());
+          p.send("answer", p.pc.localDescription);
+        } else {
+          const p = c.pcs[s.from];
+          if (!p || p.sid !== s.fromSid) return;
+          if (s.type === "answer") await p.pc.setRemoteDescription(JSON.parse(s.data));
+          else await p.pc.addIceCandidate(JSON.parse(s.data));
+        }
+      }).catch(console.error);
+    }));
+
+    const others = (await getDocs(sub("peers", c.chatId))).docs;
+    const beat = () => setDoc(doc(sub("peers", c.chatId), me.uid), { sid: c.sid, seen: Date.now() });
+    await beat();
+    c.timer = setInterval(beat, 15000);
+
+    // The newcomer sends an offer to everyone already there
+    for (const d of others) {
+      if (d.id === me.uid || Date.now() - d.data().seen > 45000) continue;
+      const p = connect(d.id, d.data().sid);
+      await p.pc.setLocalDescription(await p.pc.createOffer());
+      p.send("offer", p.pc.localDescription);
+    }
+  } catch (e) { fail(e); leaveCall(); }
+}
+
+function connect(uid, sid) {
+  const c = call;
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  const send = (type, data) => addDoc(sub("signals", c.chatId), {
+    from: me.uid, to: uid, fromSid: c.sid, toSid: sid, type, data: JSON.stringify(data)
+  }).catch(console.error);
+  c.stream.getTracks().forEach(t => pc.addTrack(t, c.stream));
+  pc.onicecandidate = e => e.candidate && send("ice", e.candidate);
+  pc.ontrack = e => addVideo(uid, e.streams[0]);
+  return c.pcs[uid] = { pc, sid, send };
+}
+
+function addVideo(id, stream, muted = false) {
+  let v = $("v_" + id);
+  if (!v) {
+    v = document.createElement("video");
+    v.id = "v_" + id; v.autoplay = true; v.playsInline = true; v.muted = muted;
+    $("videos").append(v);
+  }
+  v.srcObject = stream;
+}
+
+function drop(id) {
+  call?.pcs[id]?.pc.close();
+  if (call) delete call.pcs[id];
+  $("v_" + id)?.remove();
+}
+
+async function leaveCall() {
+  const c = call;
+  if (!c) return;
+  Object.keys(c.pcs).forEach(drop);
+  call = null;
+  clearInterval(c.timer); c.stop?.();
+  c.stream?.getTracks().forEach(t => t.stop());
+  $("videos").replaceChildren(); $("call").hidden = true;
+  await deleteDoc(doc(sub("peers", c.chatId), me.uid)).catch(console.error);
+}
+
+$("hang").onclick = leaveCall;
+$("mute").onclick = () => {
+  const t = call.stream.getAudioTracks()[0];
+  t.enabled = !t.enabled;
+  $("mute").textContent = t.enabled ? "Mute" : "Unmute";
+};
+$("cam").onclick = () => {
+  const t = call.stream.getVideoTracks()[0];
+  t.enabled = !t.enabled;
+  $("cam").textContent = t.enabled ? "Camera off" : "Camera on";
+};
+addEventListener("pagehide", leaveCall);
+</script>
+</body>
+</html>
